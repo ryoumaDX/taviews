@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Air Hockey</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #1a1a2e;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Arial', sans-serif;
+      color: white;
+    }
+    h1 {
+      font-size: 2rem;
+      margin-bottom: 12px;
+      color: #00d4ff;
+      text-shadow: 0 0 20px #00d4ff88;
+      letter-spacing: 4px;
+    }
+    #score {
+      font-size: 1.4rem;
+      margin-bottom: 12px;
+      letter-spacing: 2px;
+    }
+    #score span { color: #00d4ff; font-weight: bold; }
+    canvas {
+      border: 3px solid #00d4ff;
+      border-radius: 12px;
+      box-shadow: 0 0 30px #00d4ff44;
+      cursor: none;
+    }
+    #message {
+      margin-top: 14px;
+      font-size: 1rem;
+      color: #aaa;
+    }
+    #restart {
+      display: none;
+      margin-top: 12px;
+      padding: 10px 28px;
+      background: #00d4ff;
+      color: #1a1a2e;
+      border: none;
+      border-radius: 8px;
+      font-size: 1rem;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    #restart:hover { background: #00b8d9; }
+  </style>
+</head>
+<body>
+  <h1>AIR HOCKEY</h1>
+  <div id="score">CPU <span id="cpu-score">0</span> &nbsp;|&nbsp; YOU <span id="player-score">0</span></div>
+  <canvas id="canvas" width="400" height="600"></canvas>
+  <div id="message">マウスを動かしてパックを打て！</div>
+  <button id="restart" onclick="startGame()">もう一度</button>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    const GOAL_WIDTH = 140;
+    const PADDLE_R = 28;
+    const PUCK_R = 18;
+    const WIN_SCORE = 7;
+
+    let playerScore = 0, cpuScore = 0;
+    let gameOver = false;
+    let animId;
+
+    const player = { x: W / 2, y: H - 80, r: PADDLE_R, vx: 0, vy: 0 };
+    const cpu    = { x: W / 2, y: 80,     r: PADDLE_R, vx: 0, vy: 0 };
+    const puck   = { x: W / 2, y: H / 2,  r: PUCK_R,  vx: 3, vy: 4 };
+
+    let mouseX = W / 2, mouseY = H - 80;
+    let prevMouseX = mouseX, prevMouseY = mouseY;
+
+    canvas.addEventListener('mousemove', e => {
+      const rect = canvas.getBoundingClientRect();
+      prevMouseX = mouseX;
+      prevMouseY = mouseY;
+      mouseX = e.clientX - rect.left;
+      mouseY = e.clientY - rect.top;
+    });
+
+    canvas.addEventListener('touchmove', e => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      prevMouseX = mouseX;
+      prevMouseY = mouseY;
+      mouseX = e.touches[0].clientX - rect.left;
+      mouseY = e.touches[0].clientY - rect.top;
+    }, { passive: false });
+
+    function resetPuck(dir) {
+      puck.x = W / 2;
+      puck.y = H / 2;
+      puck.vx = (Math.random() - 0.5) * 4;
+      puck.vy = dir * 5;
+    }
+
+    function clamp(val, min, max) { return Math.max(min, Math.min(max, val)); }
+
+    function circleColl(a, b) {
+      const dx = a.x - b.x, dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy) < a.r + b.r;
+    }
+
+    function resolveCollision(paddle, p) {
+      const dx = p.x - paddle.x, dy = p.y - paddle.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const nx = dx / dist, ny = dy / dist;
+      const overlap = paddle.r + p.r - dist;
+      p.x += nx * overlap;
+      p.y += ny * overlap;
+      const rel = (p.vx - paddle.vx) * nx + (p.vy - paddle.vy) * ny;
+      if (rel < 0) {
+        const impulse = -1.6 * rel;
+        p.vx += impulse * nx;
+        p.vy += impulse * ny;
+        // Transfer some paddle velocity
+        p.vx += paddle.vx * 0.3;
+        p.vy += paddle.vy * 0.3;
+      }
+      // Speed cap
+      const speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+      const maxSpeed = 14;
+      if (speed > maxSpeed) { p.vx = p.vx / speed * maxSpeed; p.vy = p.vy / speed * maxSpeed; }
+    }
+
+    function updateCPU() {
+      const targetX = puck.x;
+      const targetY = puck.vy < 0 ? clamp(puck.y + puck.vy * 8, 40, H / 2 - 20) : 80;
+      const dx = targetX - cpu.x, dy = targetY - cpu.y;
+      const speed = 4.5;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 2) {
+        cpu.vx = (dx / dist) * speed;
+        cpu.vy = (dy / dist) * speed;
+        cpu.x += cpu.vx;
+        cpu.y += cpu.vy;
+      }
+      cpu.x = clamp(cpu.x, cpu.r, W - cpu.r);
+      cpu.y = clamp(cpu.y, cpu.r, H / 2 - cpu.r - 2);
+    }
+
+    function update() {
+      if (gameOver) return;
+
+      // Player paddle follows mouse (top half is forbidden)
+      const prevX = player.x, prevY = player.y;
+      player.x += (mouseX - player.x) * 0.35;
+      player.y += (mouseY - player.y) * 0.35;
+      player.x = clamp(player.x, player.r, W - player.r);
+      player.y = clamp(player.y, H / 2 + player.r + 2, H - player.r);
+      player.vx = player.x - prevX;
+      player.vy = player.y - prevY;
+
+      updateCPU();
+
+      // Puck movement
+      puck.x += puck.vx;
+      puck.y += puck.vy;
+
+      // Wall bounce
+      if (puck.x - puck.r < 0) { puck.x = puck.r; puck.vx = Math.abs(puck.vx); }
+      if (puck.x + puck.r > W) { puck.x = W - puck.r; puck.vx = -Math.abs(puck.vx); }
+
+      // Top wall / CPU goal
+      if (puck.y - puck.r < 0) {
+        const gx1 = (W - GOAL_WIDTH) / 2, gx2 = (W + GOAL_WIDTH) / 2;
+        if (puck.x > gx1 && puck.x < gx2) {
+          // Player scores
+          playerScore++;
+          document.getElementById('player-score').textContent = playerScore;
+          checkWin();
+          if (!gameOver) resetPuck(1);
+          return;
+        } else {
+          puck.y = puck.r; puck.vy = Math.abs(puck.vy);
+        }
+      }
+
+      // Bottom wall / Player goal
+      if (puck.y + puck.r > H) {
+        const gx1 = (W - GOAL_WIDTH) / 2, gx2 = (W + GOAL_WIDTH) / 2;
+        if (puck.x > gx1 && puck.x < gx2) {
+          // CPU scores
+          cpuScore++;
+          document.getElementById('cpu-score').textContent = cpuScore;
+          checkWin();
+          if (!gameOver) resetPuck(-1);
+          return;
+        } else {
+          puck.y = H - puck.r; puck.vy = -Math.abs(puck.vy);
+        }
+      }
+
+      // Center line (soft boundary)
+      if (puck.y > H / 2 + 2) {
+        if (circleColl(player, puck)) resolveCollision(player, puck);
+      } else {
+        if (circleColl(cpu, puck)) resolveCollision(cpu, puck);
+      }
+
+      // Minimal friction
+      puck.vx *= 0.999;
+      puck.vy *= 0.999;
+    }
+
+    function checkWin() {
+      if (playerScore >= WIN_SCORE || cpuScore >= WIN_SCORE) {
+        gameOver = true;
+        const msg = playerScore >= WIN_SCORE ? '🎉 あなたの勝ち！' : '😢 CPUの勝ち…';
+        document.getElementById('message').textContent = msg;
+        document.getElementById('restart').style.display = 'inline-block';
+      }
+    }
+
+    function drawTable() {
+      // Background
+      ctx.fillStyle = '#0d1b2a';
+      ctx.fillRect(0, 0, W, H);
+
+      // Center line
+      ctx.setLineDash([12, 8]);
+      ctx.strokeStyle = '#ffffff22';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, H / 2);
+      ctx.lineTo(W, H / 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Center circle
+      ctx.strokeStyle = '#ffffff22';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, 50, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Goals
+      const gx1 = (W - GOAL_WIDTH) / 2, gx2 = (W + GOAL_WIDTH) / 2;
+      ctx.lineWidth = 4;
+      // Top goal (CPU side)
+      ctx.strokeStyle = '#ff4444';
+      ctx.beginPath();
+      ctx.moveTo(gx1, 0);
+      ctx.lineTo(gx1, 8);
+      ctx.moveTo(gx2, 0);
+      ctx.lineTo(gx2, 8);
+      ctx.stroke();
+      ctx.fillStyle = '#ff444422';
+      ctx.fillRect(gx1, 0, GOAL_WIDTH, 8);
+
+      // Bottom goal (Player side)
+      ctx.strokeStyle = '#00d4ff';
+      ctx.beginPath();
+      ctx.moveTo(gx1, H - 8);
+      ctx.lineTo(gx1, H);
+      ctx.moveTo(gx2, H - 8);
+      ctx.lineTo(gx2, H);
+      ctx.stroke();
+      ctx.fillStyle = '#00d4ff22';
+      ctx.fillRect(gx1, H - 8, GOAL_WIDTH, 8);
+    }
+
+    function drawPaddle(p, color, label) {
+      const grad = ctx.createRadialGradient(p.x - p.r * 0.3, p.y - p.r * 0.3, 2, p.x, p.y, p.r);
+      grad.addColorStop(0, '#ffffff');
+      grad.addColorStop(0.4, color);
+      grad.addColorStop(1, color + '88');
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff88';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // Inner ring
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * 0.45, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ffffff55';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    function drawPuck() {
+      const grad = ctx.createRadialGradient(puck.x - 4, puck.y - 4, 2, puck.x, puck.y, puck.r);
+      grad.addColorStop(0, '#888');
+      grad.addColorStop(0.6, '#444');
+      grad.addColorStop(1, '#222');
+      ctx.beginPath();
+      ctx.arc(puck.x, puck.y, puck.r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff33';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      // Shine
+      ctx.beginPath();
+      ctx.arc(puck.x - 5, puck.y - 5, puck.r * 0.3, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff33';
+      ctx.fill();
+    }
+
+    function draw() {
+      drawTable();
+      drawPaddle(cpu, '#ff4444', 'CPU');
+      drawPaddle(player, '#00d4ff', 'YOU');
+      drawPuck();
+    }
+
+    function loop() {
+      update();
+      draw();
+      if (!gameOver) animId = requestAnimationFrame(loop);
+    }
+
+    function startGame() {
+      if (animId) cancelAnimationFrame(animId);
+      playerScore = 0; cpuScore = 0;
+      document.getElementById('player-score').textContent = '0';
+      document.getElementById('cpu-score').textContent = '0';
+      document.getElementById('message').textContent = 'マウスを動かしてパックを打て！';
+      document.getElementById('restart').style.display = 'none';
+      gameOver = false;
+      player.x = W / 2; player.y = H - 80;
+      cpu.x = W / 2;    cpu.y = 80;
+      resetPuck(1);
+      loop();
+    }
+
+    startGame();
+  </script>
+</body>
+</html>
